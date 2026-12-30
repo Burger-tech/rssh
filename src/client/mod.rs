@@ -1,10 +1,11 @@
 //! The client: connects, runs one session, and keeps that session going
 //! across lost connections.
 
+pub mod copy;
 mod forward;
 pub mod tty;
 
-pub use forward::Forward;
+pub use forward::{Forward, Kind};
 
 use crate::{
     codec::{Packer, Unpacker},
@@ -12,7 +13,8 @@ use crate::{
     term::Scanner,
     transport::{self, Dial},
     wire::{
-        self, Dec, Enc, MAX_DATA, MAX_FRAME, Pty, Request, SessionId, c2s, close, frame, read_frame, read_reply, s2c,
+        self, COVER_DATA, Dec, Enc, MAX_DATA, MAX_FRAME, Pty, Request, SessionId, c2s, close, frame, read_frame,
+        read_reply, s2c,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -29,18 +31,23 @@ use std::{
 };
 use tokio::{
     io::BufReader,
-    signal::unix::{SignalKind, signal},
     sync::{Notify, mpsc, watch},
 };
 
 /// Input kept until the server confirms it.
-const INPUT_CAP: usize = 4 << 20;
+const INPUT_CAP: usize = wire::INPUT_WINDOW as usize;
 /// Confirm output this often: often enough on a terminal for the server to
 /// notice a slow link, rarely enough otherwise to cost nothing.
 const ACK_TERMINAL: u64 = 4 * 1024;
 const ACK_COMMAND: u64 = 256 * 1024;
 /// Give up on a connection that has not answered for this long.
 const SILENCE: Duration = Duration::from_secs(5);
+/// Receiving this much in half a second counts as busy.
+const BUSY: u64 = 32 * 1024;
+/// When hiding typing: the beat, and more input than anyone types at once,
+/// which is sent directly.
+const BEAT: Duration = Duration::from_millis(20);
+const PASTE: usize = 512;
 
 pub struct Target {
     pub host: String,
@@ -197,6 +204,11 @@ pub struct Options {
     pub forwards: Vec<Forward>,
     /// Stop trying to reconnect after this long. A terminal never stops.
     pub give_up: Duration,
+    /// Send at a steady beat while the user types, so that someone watching
+    /// the network cannot tell when keys were pressed.
+    pub hide_typing: bool,
+    pub input: Box<dyn Read + Send>,
+    pub output: Box<dyn Write + Send>,
 }
 
 /// Input typed or piped in, held until the server confirms it.
@@ -205,6 +217,9 @@ struct Input {
     data: std::collections::VecDeque<u8>,
     /// Stream offset of `data[0]`.
     base: u64,
+    /// How much of it the remote command has taken, which limits how much more
+    /// may be sent.
+    taken: u64,
     eof: bool,
     resized: bool,
 }
@@ -217,6 +232,8 @@ struct Shared {
     written: AtomicU64,
     /// Confirm the latest output without waiting for more.
     ack_now: AtomicBool,
+    /// Send something, only to see whether the server is still there.
+    poke: AtomicBool,
 }
 
 impl Shared {
@@ -229,6 +246,13 @@ impl Shared {
         i.base += n as u64;
         self.space.notify_waiters();
         Ok(())
+    }
+
+    fn taken(&self, off: u64) {
+        let mut i = self.input();
+        i.taken = i.taken.max(off);
+        drop(i);
+        self.changed.notify_waiters();
     }
 
     fn input(&self) -> MutexGuard<'_, Input> {
@@ -250,15 +274,14 @@ enum Out {
 
 /// Writes output on its own thread, so a stalled terminal cannot hold up
 /// input. Stops at the first error, which the session sees as a closed channel.
-fn writer(shared: Arc<Shared>, modes: Arc<Mutex<Scanner>>) -> mpsc::Sender<Out> {
+fn writer(shared: Arc<Shared>, modes: Arc<Mutex<Scanner>>, mut stdout: Box<dyn Write + Send>) -> mpsc::Sender<Out> {
     let (tx, mut rx) = mpsc::channel(16);
     std::thread::spawn(move || {
-        let write = |stderr: bool, data: &[u8]| {
+        let mut write = |stderr: bool, data: &[u8]| {
             if stderr {
                 std::io::stderr().write_all(data)
             } else {
-                let mut o = std::io::stdout().lock();
-                o.write_all(data).and_then(|()| o.flush())
+                stdout.write_all(data).and_then(|()| stdout.flush())
             }
         };
         while let Some(out) = rx.blocking_recv() {
@@ -285,12 +308,12 @@ fn writer(shared: Arc<Shared>, modes: Arc<Mutex<Scanner>>) -> mpsc::Sender<Out> 
     tx
 }
 
-fn stdin_reader() -> mpsc::Receiver<Vec<u8>> {
+fn reader(mut input: Box<dyn Read + Send>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel(4);
     std::thread::spawn(move || {
         let mut buf = vec![0; MAX_DATA];
         loop {
-            match std::io::stdin().read(&mut buf) {
+            match input.read(&mut buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Ok(n @ 1..) if tx.blocking_send(buf[..n].to_vec()).is_ok() => {}
                 _ => return,
@@ -328,14 +351,14 @@ struct Client {
 }
 
 /// Run a session to completion and return its exit status.
-pub async fn run(target: Target, opts: Options) -> Result<i32> {
-    let target = Arc::new(target);
+pub async fn run(target: Arc<Target>, mut opts: Options) -> Result<i32> {
     let shared = Arc::new(Shared {
         input: Mutex::default(),
         changed: Notify::new(),
         space: Notify::new(),
         written: AtomicU64::new(0),
         ack_now: AtomicBool::new(false),
+        poke: AtomicBool::new(false),
     });
     let modes = Arc::new(Mutex::new(Scanner::default()));
     let (id, pty, received) = match &opts.what {
@@ -344,6 +367,8 @@ pub async fn run(target: Target, opts: Options) -> Result<i32> {
         What::Nothing => ([0; 16], false, None),
     };
     let first = target.connect().await?;
+    let input = std::mem::replace(&mut opts.input, Box::new(std::io::empty()));
+    let output = std::mem::replace(&mut opts.output, Box::new(std::io::sink()));
     let mut client = Client {
         target,
         opts,
@@ -355,21 +380,21 @@ pub async fn run(target: Target, opts: Options) -> Result<i32> {
         received,
         redraw: false,
         unreachable: false,
-        out: writer(shared.clone(), modes.clone()),
+        out: writer(shared.clone(), modes.clone(), output),
         shared,
     };
     if pty && tty::interactive() {
         tty::raw_mode();
     }
-    let result = client.main_loop(first).await;
+    let result = client.main_loop(first, input).await;
     // Let everything received reach the terminal first.
     let (tx, rx) = tokio::sync::oneshot::channel();
     if client.out.send(Out::Flush(tx)).await.is_ok() {
         let _ = rx.await;
     }
     if pty && !matches!(result, Ok((_, true))) {
-        let _ = std::io::stdout().write_all(&modes.lock().unwrap().restore());
-        let _ = std::io::stdout().flush();
+        let mut out = tty::stdout();
+        let _ = out.write_all(&modes.lock().unwrap().restore()).and_then(|()| out.flush());
     }
     tty::restore();
     if client.unreachable && client.started && client.pty {
@@ -380,7 +405,7 @@ pub async fn run(target: Target, opts: Options) -> Result<i32> {
 
 impl Client {
     /// Returns the exit status, and whether the remote command ended by itself.
-    async fn main_loop(&mut self, first: (Endpoint, Connection)) -> Result<(i32, bool)> {
+    async fn main_loop(&mut self, first: (Endpoint, Connection), input: Box<dyn Read + Send>) -> Result<(i32, bool)> {
         let (current, watcher) = watch::channel(None);
         forward::start(&self.opts.forwards, watcher).await?;
 
@@ -389,6 +414,7 @@ impl Client {
         self.watch_signals(quit_tx.clone())?;
         if !matches!(self.opts.what, What::Nothing) {
             tokio::spawn(read_input(
+                input,
                 self.shared.clone(),
                 self.out.clone(),
                 quit_tx,
@@ -411,9 +437,10 @@ impl Client {
                 },
             };
             current.send_replace(Some(conn.clone()));
+            let shared = self.shared.clone();
             let end = tokio::select! {
                 e = self.attachment(&conn) => e.unwrap_or_else(End::Lost),
-                e = watchdog(&conn) => End::Lost(e),
+                e = watchdog(&conn, &shared) => End::Lost(e),
                 Some((code, status)) = quit.recv() => End::Quit(code, status),
             };
             match end {
@@ -451,21 +478,51 @@ impl Client {
 
     fn watch_signals(&self, quit: mpsc::Sender<(u32, i32)>) -> Result<()> {
         // In raw mode Ctrl-C is just input; as a signal, someone means us.
-        for (kind, status) in
-            [(SignalKind::interrupt(), 130), (SignalKind::terminate(), 143), (SignalKind::hangup(), 129)]
+        #[cfg(unix)]
         {
-            let (mut s, quit) = (signal(kind)?, quit.clone());
+            use tokio::signal::unix::{SignalKind, signal};
+            for (kind, status) in
+                [(SignalKind::interrupt(), 130), (SignalKind::terminate(), 143), (SignalKind::hangup(), 129)]
+            {
+                let (mut s, quit) = (signal(kind)?, quit.clone());
+                tokio::spawn(async move {
+                    s.recv().await;
+                    let _ = quit.send((close::HANGUP, status)).await;
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            let (mut c, mut w) = (tokio::signal::windows::ctrl_c()?, tokio::signal::windows::ctrl_close()?);
             tokio::spawn(async move {
-                s.recv().await;
+                let status = tokio::select! { _ = c.recv() => 130, _ = w.recv() => 129 };
                 let _ = quit.send((close::HANGUP, status)).await;
             });
         }
         if self.pty {
-            let (mut s, shared) = (signal(SignalKind::window_change())?, self.shared.clone());
+            let shared = self.shared.clone();
+            let resized = move || {
+                shared.input().resized = true;
+                shared.changed.notify_waiters();
+            };
+            #[cfg(unix)]
+            {
+                let mut s = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+                tokio::spawn(async move {
+                    while s.recv().await.is_some() {
+                        resized();
+                    }
+                });
+            }
+            // Windows only reports this among key events, so look instead.
+            #[cfg(windows)]
             tokio::spawn(async move {
-                while s.recv().await.is_some() {
-                    shared.input().resized = true;
-                    shared.changed.notify_waiters();
+                let mut last = tty::size();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if std::mem::replace(&mut last, tty::size()) != tty::size() {
+                        resized();
+                    }
                 }
             });
         }
@@ -515,7 +572,8 @@ impl Client {
                 .filter(|(k, _)| k == "LANG" || k == "COLORTERM" || k.starts_with("LC_"))
                 .take(64)
                 .collect();
-            let term = std::env::var("TERM").unwrap_or_else(|_| "dumb".into());
+            let term =
+                std::env::var("TERM").unwrap_or_else(|_| if cfg!(windows) { "xterm-256color" } else { "dumb" }.into());
             return Request::Open {
                 id: self.id,
                 user: self.target.user.clone(),
@@ -554,6 +612,7 @@ impl Client {
             request,
             from_rx,
             self.opts.compress,
+            self.pty && self.opts.hide_typing,
             ack_every,
             self.received.unwrap_or(0),
         );
@@ -566,13 +625,15 @@ impl Client {
 
     async fn recv_loop(&mut self, recv: &mut BufReader<RecvStream>, from: watch::Sender<Option<u64>>) -> Result<End> {
         let body = read_reply(recv).await?.map_err(Fatal)?;
-        let input_off = Dec(&body).var()?;
+        let mut d = Dec(&body);
+        let (input_off, taken) = (d.var()?, d.var()?);
         if std::mem::take(&mut self.adopting) {
             // Someone else typed what came before; ours starts here.
             self.shared.input().base = input_off;
         } else {
             self.shared.confirm(input_off)?;
         }
+        self.shared.taken(taken);
         self.started = true;
         from.send_replace(Some(input_off));
 
@@ -594,7 +655,9 @@ impl Client {
                     continue;
                 }
                 s2c::ACK => {
-                    self.shared.confirm(Dec(&body).var()?)?;
+                    let taken = Dec(&body).var()?;
+                    self.shared.confirm(taken)?;
+                    self.shared.taken(taken);
                     continue;
                 }
                 s2c::EXIT => {
@@ -602,6 +665,7 @@ impl Client {
                     let (code, signal) = (d.var()? as i32, d.var()? as i32);
                     return Ok(End::Exit(if signal > 0 { 128 + signal } else { code }));
                 }
+                s2c::COVER => continue,
                 s2c::REPLACED => bail!(Fatal("the session was ended, or attached from elsewhere".into())),
                 k => bail!(Fatal(format!("server sent unknown frame type {k}"))),
             };
@@ -615,6 +679,7 @@ impl Client {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Send the request, then input, acknowledgements and window sizes.
 async fn send_loop(
     shared: Arc<Shared>,
@@ -622,6 +687,7 @@ async fn send_loop(
     request: Request,
     mut from: watch::Receiver<Option<u64>>,
     compress: bool,
+    hide: bool,
     ack_every: u64,
     mut acked: u64,
 ) -> Result<()> {
@@ -629,18 +695,29 @@ async fn send_loop(
     let mut pos = from.wait_for(|f| f.is_some()).await?.expect("waited for it");
     let mut packer = Packer::new(compress)?;
     let mut eof_sent = false;
+    // While hiding: when the last beat was, and when to stop.
+    let mut beat: Option<(Instant, Instant)> = None;
     loop {
         let changed = shared.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
 
+        if let Some((last, until)) = beat {
+            if Instant::now() < until {
+                tokio::time::sleep(BEAT.saturating_sub(last.elapsed())).await;
+                beat = Some((Instant::now(), until));
+            } else {
+                beat = None;
+            }
+        }
         let written = shared.written.load(Ordering::Acquire);
         let ack_now = shared.ack_now.swap(false, Ordering::AcqRel);
         let mut out = Vec::new();
-        if written > acked && (ack_now || written - acked >= ack_every) {
-            acked = written;
+        let poke = shared.poke.swap(false, Ordering::AcqRel);
+        if poke || written > acked && (ack_now || written - acked >= ack_every) {
+            acked = acked.max(written);
             let mut e = Enc::default();
-            e.var(written);
+            e.var(acked);
             out.extend(frame(c2s::ACK, &e.0));
         }
         let data = {
@@ -652,8 +729,20 @@ async fn send_loop(
                 out.extend(frame(c2s::RESIZE, &e.0));
             }
             let skip = pos.checked_sub(i.base).context("server lost input it had confirmed")? as usize;
-            let n = i.data.len().saturating_sub(skip).min(MAX_DATA);
-            if n == 0 && i.eof && !eof_sent {
+            let waiting = i.data.len().saturating_sub(skip);
+            if hide && waiting > 0 {
+                // Go on for a random while after the last key, so that the end
+                // does not give it away either.
+                let mut r = [0; 2];
+                getrandom::fill(&mut r).expect("system random number generator failed");
+                let on = Duration::from_millis(1000 + u16::from_le_bytes(r) as u64 % 1000);
+                let last = beat.map_or_else(Instant::now, |b| b.0);
+                beat = Some((last, Instant::now() + on));
+            }
+            let covered = beat.is_some() && waiting <= PASTE;
+            let room = (i.taken + wire::INPUT_WINDOW).saturating_sub(pos) as usize;
+            let n = waiting.min(room).min(if covered { COVER_DATA } else { MAX_DATA });
+            if waiting == 0 && i.eof && !eof_sent {
                 eof_sent = true;
                 out.extend(frame(c2s::EOF, &[]));
             }
@@ -666,6 +755,9 @@ async fn send_loop(
                 None => frame(c2s::DATA, &data),
             });
         }
+        if beat.is_some() {
+            wire::pad(&mut out, c2s::COVER);
+        }
         if out.is_empty() {
             changed.await;
         } else {
@@ -675,10 +767,16 @@ async fn send_loop(
 }
 
 /// Move local input into the shared buffer, acting on `~` escapes.
-async fn read_input(shared: Arc<Shared>, out: mpsc::Sender<Out>, quit: mpsc::Sender<(u32, i32)>, escapes: bool) {
-    let mut stdin = stdin_reader();
+async fn read_input(
+    input: Box<dyn Read + Send>,
+    shared: Arc<Shared>,
+    out: mpsc::Sender<Out>,
+    quit: mpsc::Sender<(u32, i32)>,
+    escapes: bool,
+) {
+    let mut input = reader(input);
     let mut filter = tty::Escapes::default();
-    while let Some(chunk) = stdin.recv().await {
+    while let Some(chunk) = input.recv().await {
         let (data, command) = if escapes { filter.filter(&chunk) } else { (chunk, None) };
         loop {
             let space = shared.space.notified();
@@ -708,16 +806,26 @@ async fn read_input(shared: Arc<Shared>, out: mpsc::Sender<Out>, quit: mpsc::Sen
 /// Resolves once the server has left something unanswered for too long. Far
 /// quicker than QUIC's own timeout, and safe because a session loses nothing
 /// by reconnecting.
-async fn watchdog(conn: &Connection) -> anyhow::Error {
+async fn watchdog(conn: &Connection, shared: &Shared) -> anyhow::Error {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let (mut heard, mut asked_then) = (0, 0);
     let mut waiting: Option<Instant> = None;
+    // Bytes received by the last two ticks.
+    let mut seen = [0; 2];
     loop {
         tick.tick().await;
         let s = conn.stats();
         // Only these oblige the peer to reply; a bare acknowledgement does not.
         // Probes, which QUIC repeats while it waits, are the last two.
         let asked = s.frame_tx.stream + s.frame_tx.ping + s.frame_tx.immediate_ack;
+        let received = s.udp_rx.bytes;
+        if received == seen[1] && seen[1] - seen[0] > BUSY {
+            // A download sends nothing that needs an answer. When one stops
+            // dead, ask, or we would not notice until the next keep-alive.
+            shared.poke.store(true, Ordering::Release);
+            shared.changed.notify_waiters();
+        }
+        seen = [seen[1], received];
         if s.udp_rx.datagrams != heard {
             (heard, asked_then, waiting) = (s.udp_rx.datagrams, asked, None);
         } else if asked != asked_then {

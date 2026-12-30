@@ -2,7 +2,10 @@
 
 pub mod client;
 pub mod codec;
+pub mod config;
 pub mod keys;
+mod relay;
+#[cfg(unix)]
 pub mod server;
 pub mod term;
 pub mod transport;

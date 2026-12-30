@@ -1,75 +1,32 @@
 //! The local terminal.
 
-use anyhow::{Context, Result};
-use std::{
-    fs::File,
-    io::{BufRead, BufReader, IsTerminal, Write},
-    mem::MaybeUninit,
-    os::fd::{AsRawFd, RawFd},
-    sync::Mutex,
-};
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod os;
+
+pub use os::{raw_mode, restore, size, stdin, stdout};
+
+use anyhow::Result;
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use zeroize::Zeroizing;
 
-/// Settings to put back, whichever way the process exits.
-static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
-
-fn attributes(fd: RawFd) -> Option<libc::termios> {
-    let mut t = MaybeUninit::uninit();
-    (unsafe { libc::tcgetattr(fd, t.as_mut_ptr()) } == 0).then(|| unsafe { t.assume_init() })
-}
-
-pub fn raw_mode() {
-    if let Some(old) = attributes(0) {
-        let mut raw = old;
-        unsafe {
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(0, libc::TCSADRAIN, &raw);
-        }
-        SAVED.lock().unwrap().get_or_insert(old);
-    }
-}
-
-pub fn restore() {
-    if let Some(old) = SAVED.lock().unwrap().take() {
-        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &old) };
-    }
-}
-
-/// Columns and rows.
-pub fn size() -> (u16, u16) {
-    let mut ws = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
-    for fd in [0, 1, 2] {
-        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-            return (ws.ws_col, ws.ws_row);
-        }
-    }
-    (80, 24)
-}
-
-fn ask(prompt: &str) -> Result<(BufReader<File>, File)> {
-    let mut tty = File::options().read(true).write(true).open("/dev/tty").context("no terminal to ask on")?;
-    write!(tty, "{prompt}")?;
-    Ok((BufReader::new(tty.try_clone()?), tty))
-}
-
 pub fn prompt(text: &str) -> Result<String> {
+    let (input, mut output) = os::open()?;
+    write!(output, "{text}")?;
     let mut line = String::new();
-    ask(text)?.0.read_line(&mut line)?;
+    BufReader::new(input).read_line(&mut line)?;
     Ok(line.trim().to_owned())
 }
 
 pub fn password(text: &str) -> Result<Zeroizing<String>> {
-    let (mut input, mut tty) = ask(text)?;
-    let fd = tty.as_raw_fd();
-    let old = attributes(fd).context("no terminal to ask on")?;
-    let mut quiet = old;
-    quiet.c_lflag &= !libc::ECHO;
-    unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) };
+    let (input, mut output) = os::open()?;
+    write!(output, "{text}")?;
     let mut line = Zeroizing::new(String::new());
-    let r = input.read_line(&mut line);
-    unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
-    writeln!(tty)?;
-    r?;
+    os::quietly(&input, || BufReader::new(&input).read_line(&mut line))??;
+    writeln!(output)?;
     Ok(Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_owned()))
 }
 

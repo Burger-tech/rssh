@@ -769,9 +769,11 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rustls",
+ "socket2",
  "ssh-key",
  "tokio",
  "vt100",
+ "windows-sys 0.61.2",
  "zeroize",
  "zstd",
 ]

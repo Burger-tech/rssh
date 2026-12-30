@@ -20,9 +20,9 @@ use rustls::{
     server::danger::{ClientCertVerified, ClientCertVerifier},
     sign::CertifiedKey,
 };
+use socket2::{Domain, Socket, Type};
 use std::{
-    net::{SocketAddr, UdpSocket},
-    os::fd::AsRawFd,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -115,7 +115,7 @@ impl ServerCertVerifier for PinnedServer {
     }
 }
 
-type Authorize = dyn Fn(&PubKey) -> bool + Send + Sync;
+pub type Authorize = dyn Fn(&PubKey) -> bool + Send + Sync;
 
 struct KnownClients(Arc<Authorize>);
 
@@ -193,22 +193,17 @@ fn endpoint_config(cid_len: usize) -> EndpointConfig {
 }
 
 fn endpoint(addr: SocketAddr, cid_len: usize, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint> {
-    let socket = UdpSocket::bind(addr)?;
-    // Best effort: the kernel caps these at net.core.{r,w}mem_max.
-    let size: libc::c_int = 4 << 20;
-    for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
-        unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                opt,
-                (&raw const size).cast(),
-                size_of_val(&size) as libc::socklen_t,
-            );
-        }
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+    if addr.is_ipv6() {
+        // The default differs between systems, so IPv4 gets its own socket.
+        socket.set_only_v6(true)?;
     }
+    // Best effort: systems cap these.
+    let _ = socket.set_recv_buffer_size(4 << 20);
+    let _ = socket.set_send_buffer_size(4 << 20);
+    socket.bind(&addr.into())?;
     let runtime = Arc::new(quinn::TokioRuntime);
-    Ok(quinn::Endpoint::new(endpoint_config(cid_len), server, socket, runtime)?)
+    Ok(quinn::Endpoint::new(endpoint_config(cid_len), server, socket.into(), runtime)?)
 }
 
 pub fn listen(addr: SocketAddr, id: &Identity, authorize: Arc<Authorize>) -> Result<quinn::Endpoint> {

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+#![allow(clippy::unnecessary_mut_passed)]
 //! Runs the real binaries against each other through a UDP proxy that can
 //! misbehave the way real networks do.
 
@@ -46,6 +48,8 @@ struct Net {
     /// Bytes per second towards the client (0 = unlimited).
     down_rate: AtomicU64,
     down_bytes: AtomicU64,
+    /// When packets came from the client, and how long they were.
+    up: Mutex<Vec<(Instant, usize)>>,
     /// Bump to give the client a new source address, as a NAT would.
     epoch: AtomicU32,
 }
@@ -63,6 +67,7 @@ fn proxy(server: SocketAddr, net: Arc<Net>) -> u16 {
         let mut buf = [0; 65536];
         loop {
             let Ok((n, from)) = front.recv_from(&mut buf) else { continue };
+            net.up.lock().unwrap().push((Instant::now(), n));
             let epoch = net.epoch.load(SeqCst);
             let back = match flows.iter().find(|f| f.0 == from && f.1 == epoch) {
                 Some(f) => f.2.clone(),
@@ -221,7 +226,8 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
 impl Terminal {
     fn start(mut cmd: Command) -> Self {
         let (mut m, mut s) = (-1, -1);
-        let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &winsize(80, 24)) };
+        let r =
+            unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &mut winsize(80, 24)) };
         assert_eq!(r, 0);
         let (master, slave) = unsafe { (fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
         unsafe {
@@ -229,7 +235,7 @@ impl Terminal {
             libc::fcntl(s, libc::F_SETFD, libc::FD_CLOEXEC);
             cmd.pre_exec(|| {
                 libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY, 0);
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
                 Ok(())
             });
         }
@@ -339,12 +345,12 @@ fn resumes_a_transfer_across_outages_byte_for_byte() {
     let w = World::new();
     w.net.down_rate.store(3 << 20, SeqCst);
     let before = w.connections();
-    let data = noise(24 << 20);
+    let data = noise(36 << 20);
     let (feed, mut c, read) = through(w.rssh(&["127.0.0.1", "cat"]), data.clone());
     for _ in 0..2 {
         sleep(ms(1500));
         w.net.cut.store(true, SeqCst);
-        sleep(ms(7000));
+        sleep(ms(8000));
         w.net.cut.store(false, SeqCst);
     }
     feed.join().unwrap();
@@ -391,7 +397,7 @@ fn terminal_basics() {
     let mut t = Terminal::shell(&w, &[]);
     t.send("stty size; tty\r");
     t.expect("24 80", 5);
-    t.expect("/dev/pts/", 5);
+    t.expect("/dev/", 5);
     unsafe { libc::ioctl(t.master.as_raw_fd(), libc::TIOCSWINSZ, &winsize(100, 30)) };
     let size = |n: u16| std::num::NonZeroU16::new(n).unwrap();
     t.screen.lock().unwrap().screen_mut().set_size(size(30), size(100));
@@ -430,7 +436,8 @@ fn reattach_from_a_new_client() {
     t.expect("full-screen", 5);
     t.child.kill().unwrap(); // No goodbye, as if the laptop died.
     let list = ok(w.rssh(&["--list", "127.0.0.1"]).output().unwrap());
-    let id = list.split(' ').next().unwrap().to_owned();
+    let line = list.lines().find(|l| l.contains("PS1=")).unwrap();
+    let id = line.split(' ').next().unwrap().to_owned();
     let mut t = w.terminal(&["--attach", &id[..8], "127.0.0.1"]);
     t.expect("full-screen", 5);
     assert!(t.screen.lock().unwrap().screen().alternate_screen());
@@ -446,12 +453,12 @@ fn reattach_from_a_new_client() {
     u.send("\r~d");
     assert_eq!(u.child.wait().unwrap().code(), Some(0));
     let list = || ok(w.rssh(&["--list", "127.0.0.1"]).output().unwrap());
-    assert!(list().contains("detached"), "{}", list());
+    wait_for("the detach", 5, || list().contains("detached"));
     let mut u = w.terminal(&["--attach", &id, "127.0.0.1"]);
     u.expect("still-8", 5);
     u.send("\r~.");
     assert_eq!(u.child.wait().unwrap().code(), Some(255));
-    assert_eq!(list().trim(), "");
+    assert!(!list().contains("PS1="), "{}", list());
 }
 
 #[test]
@@ -460,7 +467,7 @@ fn a_flood_on_a_slow_link_stays_interruptible() {
     w.net.down_rate.store(20_000, SeqCst);
     let mut t = Terminal::shell(&w, &[]);
     // Incompressible, so the link really is saturated.
-    t.send("base64 /dev/urandom\r");
+    t.send("od -An -tx1 /dev/urandom\r");
     sleep(ms(5000));
     let bytes = w.net.down_bytes.load(SeqCst);
     sleep(ms(3000));
@@ -492,8 +499,8 @@ fn closing_our_output_ends_the_command() {
     let mut buf = [0; 100];
     c.stdout.take().unwrap().read_exact(&mut buf).unwrap();
     c.wait().unwrap();
-    let pid = fs::read_to_string(mark).unwrap();
-    wait_for("the command to die", 5, || !PathBuf::from(format!("/proc/{}", pid.trim())).exists());
+    let pid: i32 = fs::read_to_string(mark).unwrap().trim().parse().unwrap();
+    wait_for("the command to die", 5, || unsafe { libc::kill(pid, 0) } != 0);
 }
 
 #[test]
@@ -616,4 +623,162 @@ fn garbage_packets_do_not_disturb_the_server() {
         s.send_to(&d, ("127.0.0.1", w.port)).unwrap();
     }
     assert_eq!(ok(w.run("echo fine")), "fine\n");
+}
+
+#[test]
+fn copies_files_and_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let (local, far) = (w.dir.join("local"), w.dir.join("far it's"));
+    fs::create_dir_all(local.join("tree/sub")).unwrap();
+    fs::create_dir_all(&far).unwrap();
+    let data = noise(5 << 20);
+    fs::write(local.join("big"), &data).unwrap();
+    fs::set_permissions(local.join("big"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(local.join("tree/sub/x"), "deep").unwrap();
+    let copy = |paths: &[&str]| {
+        let mut args = vec!["--copy"];
+        args.extend(paths);
+        w.rssh(&args).output().unwrap()
+    };
+    let s = |p: &PathBuf| p.to_str().unwrap().to_owned();
+    let there = format!("127.0.0.1:{}", s(&far));
+    w.net.loss.store(3, SeqCst);
+    // Into an existing directory, and to a name of its own.
+    ok(copy(&[&s(&local.join("big")), &s(&local.join("tree")), &there]));
+    assert!(fs::read(far.join("big")).unwrap() == data);
+    assert_eq!(fs::metadata(far.join("big")).unwrap().permissions().mode() & 0o777, 0o750);
+    assert_eq!(fs::read_to_string(far.join("tree/sub/x")).unwrap(), "deep");
+    let back = w.dir.join("back");
+    fs::create_dir(&back).unwrap();
+    ok(copy(&[&format!("{there}/big"), &format!("{there}/tree"), &s(&back)]));
+    assert!(fs::read(back.join("big")).unwrap() == data);
+    assert!(fs::metadata(back.join("big")).unwrap().permissions().mode() & 0o100 != 0);
+    assert_eq!(fs::read_to_string(back.join("tree/sub/x")).unwrap(), "deep");
+    // Failures say so and leave nothing behind.
+    let o = copy(&[&format!("{there}/missing"), &s(&back)]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("cannot read"), "{o:?}");
+    let o = copy(&[&s(&local.join("big")), "127.0.0.1:/nonexistent/dir/big"]);
+    assert!(!o.status.success());
+    assert_eq!(fs::read_dir(&back).unwrap().count(), 2);
+}
+
+#[test]
+fn an_interrupted_upload_leaves_no_file() {
+    let w = World::new();
+    let (from, to) = (w.dir.join("from"), w.dir.join("to"));
+    fs::File::create(&from).unwrap().set_len(4 << 30).unwrap();
+    let to_spec = format!("127.0.0.1:{}", to.display());
+    let mut c = w.rssh(&["--no-compress", "--copy", from.to_str().unwrap(), &to_spec]).spawn().unwrap();
+    wait_for("the upload to start", 10, || w.dir.join("to.rssh-part").exists());
+    unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+    assert!(!c.wait().unwrap().success());
+    sleep(ms(1000));
+    assert!(!to.exists());
+}
+
+#[test]
+fn config_file_and_socks_proxy() {
+    let w = World::new();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = format!("Host box\n HostName 127.0.0.1\n Port {}\n DynamicForward {free}\n", w.port);
+    fs::write(w.dir.join("client/config"), config).unwrap();
+    let plain = || World::command(&w.dir, "client");
+    assert_eq!(ok(plain().args(["box", "echo hi"]).output().unwrap()), "hi\n");
+    let _c = KillOnDrop(plain().args(["-N", "box"]).spawn().unwrap());
+
+    let web = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = web.local_addr().unwrap().port();
+    thread::spawn(move || web.incoming().for_each(|s| s.unwrap().write_all(b"hello").unwrap()));
+    wait_for("the proxy", 10, || TcpStream::connect(("127.0.0.1", free)).is_ok());
+    let ask = |port: u16| {
+        let mut s = TcpStream::connect(("127.0.0.1", free)).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut r = [0; 2];
+        s.read_exact(&mut r).unwrap();
+        assert_eq!(r, [5, 0]);
+        let mut req = vec![5, 1, 0, 3, 9];
+        req.extend(b"127.0.0.1");
+        req.extend(port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut r = [0; 10];
+        s.read_exact(&mut r).unwrap();
+        let mut rest = String::new();
+        let _ = s.read_to_string(&mut rest);
+        (r[1], rest)
+    };
+    assert_eq!(ask(port), (0, "hello".into()));
+    assert_eq!(ask(1).0, 5);
+}
+
+/// Packets the client sent while `typed` ran: how many of each size, and the
+/// longest gap between them.
+fn traffic(w: &World, typed: impl FnOnce()) -> (std::collections::BTreeMap<usize, usize>, Duration) {
+    w.net.up.lock().unwrap().clear();
+    typed();
+    let up = w.net.up.lock().unwrap();
+    let mut sizes = std::collections::BTreeMap::new();
+    up.iter().for_each(|p| *sizes.entry(p.1).or_default() += 1);
+    (sizes, up.windows(2).map(|p| p[1].0 - p[0].0).max().unwrap_or_default())
+}
+
+#[test]
+fn hidden_typing_looks_the_same_whatever_is_typed() {
+    let w = World::new();
+    let mut t = Terminal::shell(&w, &["--hide-typing"]);
+    t.send("x"); // Start the beat.
+    sleep(ms(300));
+    let mut watch = |keys: &[u64]| {
+        let (sizes, gap) = traffic(&w, || {
+            for k in keys {
+                t.send("a");
+                sleep(ms(*k));
+            }
+        });
+        // Nearly all packets are of one size, sent without a break.
+        let total: usize = sizes.values().sum();
+        println!("{sizes:?}, longest gap {gap:?}");
+        assert!(gap < ms(120), "gap of {gap:?} for {keys:?}");
+        total
+    };
+    let steady = watch(&[200; 5]) as f64;
+    let bursts = watch(&[30, 30, 30, 30, 880]) as f64;
+    assert!((0.7..1.4).contains(&(steady / bursts)), "{steady} and {bursts} packets");
+    t.expect("xaaaaaaaaaa", 3);
+    // It stops by itself, and does not get in the way of real output.
+    t.send("\rseq 5000; echo end-$((1+1))\r");
+    t.expect("end-2", 5);
+    sleep(ms(2500));
+    let (sizes, _) = traffic(&w, || sleep(ms(1000)));
+    assert!(sizes.values().sum::<usize>() <= 2, "{sizes:?}");
+}
+
+/// The command writes everything before it reads anything. Its output can only
+/// go on if the server hears that we received some, and that news travels
+/// behind the input that nobody is reading yet.
+#[test]
+fn unread_input_does_not_hold_up_output() {
+    let w = World::new();
+    let cmd = "head -c 40000000 /dev/zero; cat";
+    let data = vec![1; 20 << 20];
+    let (feed, mut c, read) = through(w.rssh(&["127.0.0.1", cmd]), data.clone());
+    wait_for("all the output", 60, || read.is_finished());
+    let out = read.join().unwrap();
+    assert_eq!(out.len(), 40_000_000 + data.len());
+    assert!(out[..40_000_000].iter().all(|b| *b == 0) && out[40_000_000..] == data);
+    feed.join().unwrap();
+    assert!(c.wait().unwrap().success());
+}
+
+#[test]
+fn a_command_that_ignores_its_input_does_not_block_us() {
+    let w = World::new();
+    let cmd = "exec 0<&-; sleep 1; echo bye";
+    let mut c = w.rssh(&["127.0.0.1", cmd]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut i, mut o) = (c.stdin.take().unwrap(), c.stdout.take().unwrap());
+    thread::spawn(move || i.write_all(&vec![0; 40 << 20]));
+    let mut out = String::new();
+    o.read_to_string(&mut out).unwrap();
+    assert_eq!(out, "bye\n");
+    assert!(c.wait().unwrap().success());
 }

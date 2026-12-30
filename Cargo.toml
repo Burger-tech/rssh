@@ -11,15 +11,21 @@ repository = "https://github.com/Burger-tech/rssh"
 anyhow = "1"
 getrandom = "0.3"
 lexopt = "0.3"
-libc = "0.2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+socket2 = "0.6"
 ssh-key = { version = "0.7", features = ["ed25519", "encryption"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "macros", "process", "signal", "sync", "time"] }
 vt100 = "0.18"
 zeroize = "1"
 zstd = { version = "0.14", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [profile.release]
 lto = "thin"

@@ -7,7 +7,7 @@ use crate::{
     codec::{Packer, Unpacker},
     keys::PubKey,
     term::Term,
-    wire::{Dec, Enc, MAX_DATA, SessionId, c2s, frame, read_frame, s2c},
+    wire::{COVER_DATA, Dec, Enc, INPUT_WINDOW, MAX_DATA, SessionId, c2s, frame, pad, read_frame, s2c},
 };
 use anyhow::{Result, bail, ensure};
 use std::{
@@ -36,8 +36,11 @@ const WINDOW_START: u64 = 64 * 1024;
 const WINDOW_MAX: u64 = 4 << 20;
 /// Gather writes that land this close together into one packet.
 const GATHER: Duration = Duration::from_millis(4);
-/// Confirm input this often, so the client can forget it.
+/// Tell the client this often how much input the command has taken.
 const INPUT_ACK: u64 = 64 * 1024;
+/// How long a client's cover message keeps ours going.
+const COVERED: Duration = Duration::from_millis(100);
+const COVER_MAX: u64 = COVER_DATA as u64;
 
 struct Chunk {
     start: u64,
@@ -112,10 +115,17 @@ struct Inner {
     repaint: bool,
     /// Send a snapshot once caught up, to repair a screen the client drew on.
     redraw: bool,
+    /// The client is hiding its typing: until when small output waits for its
+    /// next message, and whether that has come.
+    covered: Option<Instant>,
+    cover_due: bool,
 
     master: Option<Arc<AsyncFd<OwnedFd>>>,
-    input: Option<mpsc::Sender<Vec<u8>>>,
+    input: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Input received; taken by the command; and reported to the client as
+    /// taken.
     input_off: u64,
+    input_taken: u64,
     input_acked: u64,
 
     /// Bumped by each attachment; an older one that notices must stop.
@@ -147,7 +157,7 @@ impl Session {
     pub fn start(id: SessionId, owner: PubKey, spec: &Spec, lossless: bool) -> Result<Arc<Self>> {
         let Spawned { mut child, pid, master } = process::spawn(spec)?;
         let master = master.map(Arc::new);
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::unbounded_channel();
         let is_pty = master.is_some();
         let session = Arc::new(Self {
             id,
@@ -168,9 +178,12 @@ impl Session {
                 flooded: false,
                 repaint: false,
                 redraw: false,
+                covered: None,
+                cover_due: false,
                 master: master.clone(),
                 input: Some(tx),
                 input_off: 0,
+                input_taken: 0,
                 input_acked: 0,
                 generation: 0,
                 detached: Some(Instant::now()),
@@ -185,19 +198,13 @@ impl Session {
         let mut readers = tokio::task::JoinSet::new();
         if let Some(m) = master {
             readers.spawn(session.clone().read_pty(m.clone()));
-            tokio::spawn(async move {
-                let mut rx = rx;
-                while let Some(d) = rx.recv().await {
-                    if pty_write(&m, &d).await.is_err() {
-                        break;
-                    }
-                }
-            });
+            tokio::spawn(session.clone().feed(rx, async move |d: &[u8]| pty_write(&m, d).await));
         } else {
             let (o, e) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
             readers.spawn(session.clone().read_pipe(o, false));
             readers.spawn(session.clone().read_pipe(e, true));
-            tokio::spawn(write_pipe(child.stdin.take().unwrap(), rx));
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::spawn(session.clone().feed(rx, async move |d: &[u8]| stdin.write_all(d).await));
         }
         let s = session.clone();
         tokio::spawn(async move {
@@ -235,6 +242,23 @@ impl Session {
 
     fn full(&self, i: &Inner) -> bool {
         self.lossless && i.end - i.base >= LOG_CAP
+    }
+
+    /// Pass queued input to the command. Ending drops `write`, and with it our
+    /// end of the pipe.
+    async fn feed<F>(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Vec<u8>>, mut write: F)
+    where
+        F: for<'a> AsyncFnMut(&'a [u8]) -> std::io::Result<()>,
+    {
+        let work = async {
+            while let Some(d) = rx.recv().await {
+                if write(&d).await.is_err() {
+                    return self.refuse_input();
+                }
+                self.taken(d.len());
+            }
+        };
+        tokio::select! { _ = work => {}, _ = self.until_closed() => {} }
     }
 
     async fn read_pty(self: Arc<Self>, fd: Arc<AsyncFd<OwnedFd>>) {
@@ -335,16 +359,17 @@ impl Session {
     }
 
     /// Take the session over, superseding any earlier attachment. Returns a
-    /// token for `serve` and the amount of input received so far.
-    pub fn attach(&self, received: Option<u64>, redraw: bool, size: Option<(u16, u16)>) -> Result<(u64, u64)> {
+    /// token for `serve` and the amounts of input received and taken so far.
+    pub fn attach(&self, received: Option<u64>, redraw: bool, size: Option<(u16, u16)>) -> Result<(u64, u64, u64)> {
         if let Some((cols, rows)) = size {
             self.resize(cols, rows);
         }
         let mut i = self.lock();
         ensure!(!i.closed, "session has ended");
+        ensure!(self.is_pty || received.is_some(), "that session has no terminal to attach to");
         let have = received.unwrap_or(i.base);
         ensure!(have <= i.end, "client claims output that was never sent");
-        ensure!(self.is_pty || (received.is_some() && have >= i.base), "output needed to resume is gone");
+        ensure!(self.is_pty || have >= i.base, "output needed to resume is gone");
         i.generation += 1;
         i.detached = None;
         i.flooded = false;
@@ -359,9 +384,9 @@ impl Session {
             i.repaint = false;
         }
         i.flight = Flight::new(i.pos, self.is_pty);
-        i.input_acked = i.input_off;
+        i.input_acked = i.input_taken;
         i.redraw = redraw && i.term.is_some();
-        let r = (i.generation, i.input_off);
+        let r = (i.generation, i.input_off, i.input_taken);
         drop(i);
         self.changed.notify_waiters();
         self.space.notify_waiters();
@@ -427,6 +452,15 @@ impl Session {
                         self.changed.notify_waiters();
                     }
                 }
+                c2s::COVER => {
+                    let mut i = self.lock();
+                    if i.generation == generation && self.is_pty {
+                        i.covered = Some(Instant::now() + COVERED);
+                        i.cover_due = true;
+                        drop(i);
+                        self.changed.notify_waiters();
+                    }
+                }
                 k => bail!("unknown frame type {k}"),
             }
         }
@@ -435,24 +469,46 @@ impl Session {
     /// Queue input for the command. Counting and queueing happen together, so
     /// a connection that dies here can neither lose nor repeat any of it.
     async fn input(&self, generation: u64, data: Vec<u8>) -> Result<()> {
-        let len = data.len() as u64;
-        let sender = self.lock().input.clone();
-        let permit = match sender {
-            Some(tx) => tx.reserve_owned().await.ok(),
-            None => None,
-        };
-        let mut i = self.lock();
-        ensure!(i.generation == generation, "session was taken over");
-        i.input_off += len;
-        // Without a permit the command has closed its input; drop the data.
-        if let Some(p) = permit {
-            p.send(data);
+        {
+            let mut i = self.lock();
+            if i.generation == generation {
+                let len = data.len() as u64;
+                ensure!(i.input_off + len - i.input_taken <= INPUT_WINDOW, "client sent more input than allowed");
+                i.input_off += len;
+                if i.input.as_ref().is_none_or(|tx| tx.send(data).is_err()) {
+                    // The command no longer reads; let the client carry on.
+                    i.input_taken = i.input_off;
+                    drop(i);
+                    self.changed.notify_waiters();
+                }
+                return Ok(());
+            }
         }
-        if i.input_off - i.input_acked >= INPUT_ACK {
-            drop(i);
+        // Another attachment took over. The sender is about to say so, and an
+        // error here would cut it off.
+        std::future::pending().await
+    }
+
+    /// The command has read this much more input.
+    fn taken(&self, n: usize) {
+        let due = {
+            let mut i = self.lock();
+            i.input_taken = (i.input_taken + n as u64).min(i.input_off);
+            i.input_taken - i.input_acked >= INPUT_ACK
+        };
+        if due {
             self.changed.notify_waiters();
         }
-        Ok(())
+    }
+
+    /// The command has closed its input: drop what is queued and all that
+    /// follows.
+    fn refuse_input(&self) {
+        let mut i = self.lock();
+        i.input = None;
+        i.input_taken = i.input_off;
+        drop(i);
+        self.changed.notify_waiters();
     }
 
     async fn send_loop(&self, generation: u64, send: &mut (impl AsyncWrite + Unpin), compress: bool) -> Result<()> {
@@ -470,7 +526,10 @@ impl Session {
             enum Next {
                 Wait(Option<Duration>),
                 Ack(u64),
+                /// Whichever comes first: a change, or this much time.
+                WaitAtMost(Duration),
                 Data(bool, Vec<u8>),
+                Covered(bool, Vec<u8>),
                 Paint(u64, Vec<u8>),
                 Exit(i32, i32),
                 Replaced,
@@ -478,11 +537,12 @@ impl Session {
             let next = {
                 let mut i = self.lock();
                 let in_flight = i.pos - i.flight.acked;
+                let cover = i.covered.map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero());
                 if i.generation != generation {
                     Next::Replaced
-                } else if i.input_off - i.input_acked >= INPUT_ACK {
-                    i.input_acked = i.input_off;
-                    Next::Ack(i.input_off)
+                } else if i.input_taken - i.input_acked >= INPUT_ACK {
+                    i.input_acked = i.input_taken;
+                    Next::Ack(i.input_taken)
                 } else if i.repaint || i.flooded || (i.redraw && i.pos == i.end) {
                     let wait = painted_at.map_or(Duration::ZERO, |t| REPAINT.saturating_sub(t.elapsed()));
                     if i.flooded && painted_at.is_some() && i.flight.acked < painted_end {
@@ -505,6 +565,16 @@ impl Session {
                         painted_end = end;
                         Next::Paint(end, bytes)
                     }
+                } else if i.cover_due && i.end - i.pos <= COVER_MAX {
+                    i.cover_due = false;
+                    let (stderr, data) = if i.pos < i.end { i.take(COVER_DATA) } else { (false, vec![]) };
+                    if !data.is_empty() {
+                        painted = None;
+                    }
+                    Next::Covered(stderr, data)
+                } else if let (Some(left), true, 1..=COVER_MAX) = (cover, i.exit.is_none(), i.end - i.pos) {
+                    // An echo sent right away would show when the key was hit.
+                    Next::WaitAtMost(left)
                 } else if i.pos < i.end && in_flight < i.flight.window {
                     // Hold back briefly if we only just sent something and
                     // little has gathered since.
@@ -539,6 +609,18 @@ impl Session {
                     tokio::time::sleep(d).await;
                     continue;
                 }
+                Next::WaitAtMost(d) => {
+                    let _ = tokio::time::timeout(d, changed).await;
+                    continue;
+                }
+                Next::Covered(stderr, data) => {
+                    let mut out = Vec::new();
+                    if !data.is_empty() {
+                        out = frame(if stderr { s2c::STDERR } else { s2c::STDOUT }, &data);
+                    }
+                    pad(&mut out, s2c::COVER);
+                    out
+                }
                 Next::Ack(off) => {
                     let mut e = Enc::default();
                     e.var(off);
@@ -566,14 +648,6 @@ impl Session {
                 }
             };
             send.write_all(&bytes).await?;
-        }
-    }
-}
-
-async fn write_pipe(mut pipe: impl AsyncWrite + Unpin, mut rx: mpsc::Receiver<Vec<u8>>) {
-    while let Some(d) = rx.recv().await {
-        if pipe.write_all(&d).await.is_err() {
-            break;
         }
     }
 }

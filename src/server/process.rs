@@ -102,8 +102,10 @@ pub fn spawn(spec: &Spec) -> Result<Spawned> {
     if let Some(p) = spec.pty {
         cmd.env("TERM", CString::new(p.term.as_str()).map_or("dumb", |_| p.term.as_str()));
         let (mut m, mut s) = (-1, -1);
-        let ws = winsize(p.cols, p.rows);
-        let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
+        // Some systems declare the last two parameters as mutable.
+        let mut ws = winsize(p.cols, p.rows);
+        #[allow(clippy::unnecessary_mut_passed)]
+        let r = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
         ensure!(r == 0, "openpty: {}", io::Error::last_os_error());
         let (m, s) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
         unsafe {
@@ -123,7 +125,7 @@ pub fn spawn(spec: &Spec) -> Result<Spawned> {
     // Only async-signal-safe calls are allowed between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::setsid() < 0 || (has_pty && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0) {
+            if libc::setsid() < 0 || (has_pty && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0) {
                 return Err(io::Error::last_os_error());
             }
             Ok(())

@@ -11,6 +11,11 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// Largest request or reply.
 pub const MAX_REQUEST: usize = 256 * 1024;
 
+/// How far the client's input may run ahead of what the command has taken.
+/// Input shares a stream with acknowledgements, so the server must always be
+/// able to read on; this bounds what it then has to hold.
+pub const INPUT_WINDOW: u64 = 4 << 20;
+
 pub type SessionId = [u8; 16];
 
 /// Connection close codes.
@@ -28,6 +33,7 @@ pub mod c2s {
     pub const EOF: u8 = 2;
     pub const RESIZE: u8 = 3;
     pub const ACK: u8 = 4;
+    pub const COVER: u8 = 5;
 }
 
 /// Frames sent by the server on a session stream.
@@ -40,6 +46,7 @@ pub mod s2c {
     pub const ACK: u8 = 5;
     pub const EXIT: u8 = 6;
     pub const REPLACED: u8 = 7;
+    pub const COVER: u8 = 8;
 }
 
 #[derive(Default)]
@@ -300,6 +307,18 @@ pub fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut e = Enc(Vec::with_capacity(body.len() + 6));
     e.u8(kind).bytes(body);
     e.0
+}
+
+/// Hiding typing: while a key may be pressed, both sides send a message of
+/// this many bytes at a steady beat, whether or not there is anything to say.
+pub const COVER_SIZE: usize = 48;
+/// The most data that fits in one, leaving room for an acknowledgement.
+pub const COVER_DATA: usize = 32;
+
+/// Pad frames to `COVER_SIZE` with one that the peer ignores.
+pub fn pad(out: &mut Vec<u8>, cover: u8) {
+    let body = [0; COVER_SIZE];
+    out.extend(frame(cover, &body[..(COVER_SIZE - 2).saturating_sub(out.len())]));
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<(u8, Vec<u8>)> {

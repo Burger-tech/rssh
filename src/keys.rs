@@ -10,10 +10,12 @@ use ssh_key::{
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 pub type PubKey = [u8; 32];
 
@@ -48,9 +50,13 @@ pub fn parse_public(s: &str) -> Result<PubKey> {
     }
 }
 
-/// `$RSSH_HOME`, else `$XDG_CONFIG_HOME/rssh`, else `~/.config/rssh`.
+/// `$RSSH_HOME`, else `$XDG_CONFIG_HOME/rssh`, else `~/.config/rssh`, or
+/// `%APPDATA%\\rssh` on Windows.
 pub fn config_dir() -> Result<PathBuf> {
     let var = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        return var("RSSH_HOME").or_else(|| var("APPDATA").map(|p| p.join("rssh"))).context("APPDATA is not set");
+    }
     var("RSSH_HOME")
         .or_else(|| var("XDG_CONFIG_HOME").map(|p| p.join("rssh")))
         .or_else(|| var("HOME").map(|p| p.join(".config/rssh")))
@@ -59,9 +65,22 @@ pub fn config_dir() -> Result<PathBuf> {
 
 fn create_parent(path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let mut b = fs::DirBuilder::new();
+        #[cfg(unix)]
+        b.mode(0o700);
+        b.recursive(true).create(dir)?;
     }
     Ok(())
+}
+
+/// Options for creating files nobody else may read. On Windows, files inside a
+/// user's profile are private already.
+fn private() -> fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = fs::OpenOptions::new();
+    #[cfg(unix)]
+    o.mode(0o600);
+    o
 }
 
 pub struct Identity {
@@ -78,7 +97,9 @@ impl Identity {
     }
 
     pub fn load(path: &Path, passphrase: impl FnOnce() -> Result<Zeroizing<String>>) -> Result<Self> {
+        #[allow(unused_variables)]
         let meta = fs::metadata(path).with_context(|| format!("cannot open {}", path.display()))?;
+        #[cfg(unix)]
         ensure!(meta.mode() & 0o077 == 0, "{} is readable by other users; run chmod 600 on it", path.display());
         let pem = Zeroizing::new(fs::read(path)?);
         let mut key = PrivateKey::from_openssh(&pem[..])
@@ -95,7 +116,7 @@ impl Identity {
     pub fn save(&self, path: &Path) -> Result<()> {
         create_parent(path)?;
         let key = PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&self.seed)), "")?;
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        let mut f = private().write(true).create_new(true).open(path)?;
         f.write_all(key.to_openssh(LineEnding::LF)?.as_bytes())?;
         f.sync_all()?;
         Ok(())
@@ -145,7 +166,7 @@ pub fn append_line(path: &Path, line: &str) -> Result<()> {
     }
     text.push_str(line);
     text.push('\n');
-    let mut f = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    let mut f = private().append(true).create(true).open(path)?;
     f.write_all(text.as_bytes())?;
     Ok(())
 }
@@ -200,6 +221,7 @@ pub fn parse_grant(line: &str) -> Result<Grant> {
     Ok(grant)
 }
 
+#[cfg(unix)]
 /// Look a key up in `authorized_keys`. Read on every use, so removing a line
 /// takes effect at once.
 pub fn authorized(path: &Path, key: &PubKey) -> Result<Option<Grant>> {
@@ -252,6 +274,7 @@ mod tests {
         let (a, created) = Identity::load_or_create(&path, || unreachable!()).unwrap();
         let (b, again) = Identity::load_or_create(&path, || unreachable!()).unwrap();
         assert!(created && !again && a.public == b.public && *a.pkcs8() == *b.pkcs8());
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(from_spki(&to_spki(&a.public)), Some(a.public));
         fs::remove_dir_all(dir).unwrap();

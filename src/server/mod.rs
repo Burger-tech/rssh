@@ -6,6 +6,7 @@ mod session;
 
 use crate::{
     keys::{self, Grant, Identity, PubKey},
+    relay::pipe,
     transport,
     wire::{self, MAX_REQUEST, Request, SessionId, close, printable, read_message, reply},
 };
@@ -23,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::BufReader,
     net::{TcpListener, TcpStream},
     sync::Notify,
 };
@@ -36,7 +37,7 @@ const IGNORE_ABOVE: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Config {
-    pub listen: SocketAddr,
+    pub listen: Vec<SocketAddr>,
     pub identity: Identity,
     pub authorized_keys: PathBuf,
     /// How long a session waits for its client to come back.
@@ -58,11 +59,11 @@ fn log(msg: std::fmt::Arguments) {
     eprintln!("rsshd: {msg}");
 }
 
-/// Start serving. Returns the bound address and a future that runs forever.
-pub fn start(config: Config) -> Result<(SocketAddr, impl Future<Output = ()>)> {
+/// Start serving in the background. Returns the bound addresses.
+pub fn start(config: Config) -> Result<Vec<SocketAddr>> {
     let user = process::current_user()?;
     let path = config.authorized_keys.clone();
-    let authorize = Arc::new(move |key: &PubKey| match keys::authorized(&path, key) {
+    let authorize: Arc<transport::Authorize> = Arc::new(move |key: &PubKey| match keys::authorized(&path, key) {
         Ok(Some(_)) => true,
         Ok(None) => {
             log(format_args!("rejected unknown key {}", keys::fingerprint(key)));
@@ -73,8 +74,19 @@ pub fn start(config: Config) -> Result<(SocketAddr, impl Future<Output = ()>)> {
             false
         }
     });
-    let endpoint = transport::listen(config.listen, &config.identity, authorize)?;
-    let addr = endpoint.local_addr()?;
+    let mut endpoints = Vec::new();
+    let mut failed = None;
+    for addr in &config.listen {
+        // Do without IPv6 (or IPv4) where the system lacks it.
+        match transport::listen(*addr, &config.identity, authorize.clone()) {
+            Ok(e) => endpoints.push(e),
+            Err(e) => failed = Some(e),
+        }
+    }
+    if endpoints.is_empty() {
+        return Err(failed.unwrap_or_else(|| anyhow::anyhow!("no address to listen on")));
+    }
+    let addrs = endpoints.iter().map(|e| e.local_addr()).collect::<Result<_, _>>()?;
     let server = Arc::new(Server {
         config,
         user,
@@ -98,16 +110,28 @@ pub fn start(config: Config) -> Result<(SocketAddr, impl Future<Output = ()>)> {
         }
     });
 
-    Ok((addr, async move {
+    for endpoint in endpoints {
+        tokio::spawn(server.clone().accept(endpoint));
+    }
+    Ok(addrs)
+}
+
+struct Peer {
+    key: PubKey,
+    conn: Connection,
+}
+
+impl Server {
+    async fn accept(self: Arc<Self>, endpoint: quinn::Endpoint) {
         while let Some(incoming) = endpoint.accept().await {
-            let pending = server.handshakes.load(Ordering::Relaxed);
+            let pending = self.handshakes.load(Ordering::Relaxed);
             if pending > IGNORE_ABOVE {
                 incoming.ignore();
             } else if pending > RETRY_ABOVE && !incoming.remote_address_validated() && incoming.may_retry() {
                 let _ = incoming.retry();
             } else {
-                server.handshakes.fetch_add(1, Ordering::Relaxed);
-                let server = server.clone();
+                self.handshakes.fetch_add(1, Ordering::Relaxed);
+                let server = self.clone();
                 tokio::spawn(async move {
                     let peer = incoming.remote_address();
                     let done = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await;
@@ -118,15 +142,8 @@ pub fn start(config: Config) -> Result<(SocketAddr, impl Future<Output = ()>)> {
                 });
             }
         }
-    }))
-}
+    }
 
-struct Peer {
-    key: PubKey,
-    conn: Connection,
-}
-
-impl Server {
     fn sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Arc<Session>>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -236,9 +253,9 @@ impl Server {
         if session.forced != grant.command.is_some() {
             return Err(Refused("this key's restrictions changed since the session started".into()));
         }
-        let (generation, input_off) = session.attach(received, redraw, size)?;
+        let (generation, input_off, input_taken) = session.attach(received, redraw, size)?;
         let mut body = wire::Enc::default();
-        body.var(input_off).u8(session.is_pty as u8);
+        body.var(input_off).var(input_taken);
         let result = async {
             send.write_all(&reply(Ok(&body.0))).await?;
             session.serve(generation, send, recv, compress).await
@@ -359,23 +376,4 @@ impl<E: Into<anyhow::Error>> From<E> for Refused {
     fn from(e: E) -> Self {
         Self(format!("{:#}", e.into()))
     }
-}
-
-/// Shuttle bytes between a TCP connection and a stream until both directions
-/// finish, passing on half-closes.
-pub(crate) async fn pipe(tcp: TcpStream, send: &mut SendStream, recv: &mut BufReader<RecvStream>) -> Result<()> {
-    let _ = tcp.set_nodelay(true);
-    let (mut r, mut w) = tcp.into_split();
-    let up = async {
-        tokio::io::copy(&mut r, send).await?;
-        let _ = send.finish();
-        anyhow::Ok(())
-    };
-    let down = async {
-        tokio::io::copy_buf(recv, &mut w).await?;
-        w.shutdown().await?;
-        anyhow::Ok(())
-    };
-    tokio::try_join!(up, down)?;
-    Ok(())
 }

@@ -5,14 +5,18 @@ use rssh::{
     keys::{self, Identity},
     server,
 };
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    time::Duration,
+};
 
 const USAGE: &str = "\
 Usage: rsshd [serve] [options]     run the server for your own account
        rsshd authorize 'KEY'       let a public key in (from `rssh --pubkey`)
        rsshd fingerprint           print this host's key fingerprint
 
-  --listen ADDR:PORT       default [::]:7722, which includes IPv4
+  --listen ADDR:PORT       may be repeated; default [::]:7722 and 0.0.0.0:7722
   --linger-shell HOURS     keep a disconnected terminal this long (default 24)
   --linger-command MINS    likewise for a command without one (default 15)
   --allow-root             run as root, giving authorized keys a root shell
@@ -30,14 +34,14 @@ fn host_key(dir: &Path) -> Result<Identity> {
 
 async fn run() -> Result<()> {
     let dir = keys::config_dir()?;
-    let mut listen: Option<SocketAddr> = None;
+    let mut listen: Vec<SocketAddr> = vec![];
     let (mut shell, mut command) = (24u64, 15u64);
     let mut allow_root = false;
     let mut words = Vec::new();
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
         match arg {
-            Long("listen") => listen = Some(p.value()?.parse()?),
+            Long("listen") => listen.push(p.value()?.parse()?),
             Long("linger-shell") => shell = p.value()?.parse()?,
             Long("linger-command") => command = p.value()?.parse()?,
             Long("allow-root") => allow_root = true,
@@ -78,28 +82,22 @@ async fn run() -> Result<()> {
     );
     let identity = host_key(&dir)?;
     let print = keys::fingerprint(&identity.public);
-    let start = |listen| {
-        server::start(server::Config {
-            listen,
-            identity: Identity::load(&dir.join("host_ed25519"), || unreachable!("checked above"))?,
-            authorized_keys: authorized_keys.clone(),
-            linger_terminal: Duration::from_secs(shell.saturating_mul(3600)),
-            linger_command: Duration::from_secs(command.saturating_mul(60)),
-        })
-    };
-    let (addr, serve) = match listen {
-        Some(a) => start(a)?,
-        // Fall back to IPv4 where IPv6 is disabled.
-        None => start((std::net::Ipv6Addr::UNSPECIFIED, DEFAULT_PORT).into())
-            .or_else(|_| start((std::net::Ipv4Addr::UNSPECIFIED, DEFAULT_PORT).into()))?,
-    };
-    eprintln!("rsshd: listening on {addr}/udp, host key {print}");
+    let any = [(Ipv6Addr::UNSPECIFIED, DEFAULT_PORT).into(), (Ipv4Addr::UNSPECIFIED, DEFAULT_PORT).into()];
+    let addrs = server::start(server::Config {
+        listen: if listen.is_empty() { any.into() } else { listen },
+        identity,
+        authorized_keys: authorized_keys.clone(),
+        linger_terminal: Duration::from_secs(shell.saturating_mul(3600)),
+        linger_command: Duration::from_secs(command.saturating_mul(60)),
+    })?;
+    for addr in addrs {
+        eprintln!("rsshd: listening on {addr}/udp, host key {print}");
+    }
     if !authorized_keys.exists() {
         eprintln!("rsshd: nobody can log in yet; add a key with `rsshd authorize`");
     }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        () = serve => {}
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
@@ -107,7 +105,7 @@ async fn run() -> Result<()> {
 }
 
 #[tokio::main]
-async fn main() {
+pub async fn main() {
     if let Err(e) = run().await {
         eprintln!("rsshd: {e:#}");
         std::process::exit(1);
