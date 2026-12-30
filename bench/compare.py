@@ -145,7 +145,8 @@ def startup():
 def typing():
     print("\nType 100 characters at 7 per second into a remote shell, 50 ms round trip")
     link(delay=50)
-    for name, tool in (("ssh", SSH), ("ssh, no timing cover", QUIET), ("rssh", TOOLS["rssh"])):
+    for name, tool in (("ssh", SSH), ("ssh, no timing cover", QUIET), ("rssh", TOOLS["rssh"]),
+                       ("rssh --hide-typing", TOOLS["rssh"] + ["--hide-typing"])):
         t = Term(tool, "PS1='ready> ' exec sh -i")
         assert t.pump(10, b"ready> "), t.seen
         t.pump(1)

@@ -759,7 +759,7 @@ fn hidden_typing_looks_the_same_whatever_is_typed() {
 #[test]
 fn unread_input_does_not_hold_up_output() {
     let w = World::new();
-    let cmd = "head -c 40000000 /dev/zero; cat";
+    let cmd = "dd if=/dev/zero bs=1000000 count=40 2> /dev/null; cat";
     let data = vec![1; 20 << 20];
     let (feed, mut c, read) = through(w.rssh(&["127.0.0.1", cmd]), data.clone());
     wait_for("all the output", 60, || read.is_finished());

@@ -61,10 +61,17 @@ server itself restarted in between.
 
 Both directions of a session are byte streams with 64-bit offsets. Output
 offsets count stdout and stderr together, in the order the server read them.
-The reply to Open and Resume is the input offset (`var`) that the server has
-reached and a byte that is 1 for a terminal. The client continues its input
-from there, and the server continues output from `received`. Each side keeps
-what it sent until the other confirms it.
+The reply to Open and Resume is two input offsets (`var` each): how much the
+server has received, and how much of that the command has taken. The client
+continues its input from the first, and the server continues output from
+`received`. Each side keeps what it sent until the other confirms it.
+
+The server confirms input when the command has taken it. The client may send at
+most 4 MiB beyond that point. The server always reads what arrives and treats
+more than 4 MiB as an error. This matters because output confirmations travel
+behind the input: if a server stopped reading when a command stops taking
+input, it would not hear that its output had arrived, and both could wait for
+each other for ever.
 
 After the reply, both sides send frames: a type byte, then `bytes`.
 
@@ -75,7 +82,8 @@ After the reply, both sides send frames: a type byte, then `bytes`.
 | 2 | end of input | 4 | snapshot: new output offset `var`, compressed data |
 | 3 | resize: cols `var`, rows `var` | 5 | input confirmed: offset `var` |
 | 4 | output confirmed: offset `var` | 6 | exit: code `var`, signal `var` |
-| | | 7 | replaced: attached elsewhere, or ended |
+| 5 | cover: padding | 7 | replaced: attached elsewhere, or ended |
+| | | 8 | cover: padding |
 
 A session has one attachment at a time, and a new one displaces the old. The
 client closes the connection with code 0 when it is finished, 1 to hang up and
@@ -107,6 +115,16 @@ Unconfirmed terminal output is limited to a window between 16 KiB and 4 MiB,
 which halves when confirmations slow down. That keeps queues short, and with
 them the delay before Ctrl-C shows an effect.
 
+### Hiding when keys are pressed
+
+Unless asked to, neither side sends cover frames. With `--hide-typing`, the
+client sends a message every 20 ms from the first key press until one to two
+seconds after the last (chosen at random), and the server answers each. Every message is
+padded to 48 bytes with a cover frame, whether or not it carries a key or its
+echo. An observer sees when a burst of typing starts and ends, but not the keys
+within it. Output that does not fit, such as a file listing, is sent as usual
+and does show.
+
 ### Detecting a dead connection
 
 The client reconnects once something has gone unanswered for five seconds. It
@@ -134,7 +152,8 @@ refer to the ones on your command line.
 
 Known limits:
 
-- Packet timing and sizes are visible and reveal typing rhythm.
+- Packet timing and sizes are visible. They reveal typing rhythm unless
+  `--hide-typing` is used.
 - Compression can leak secrets to someone who both controls part of a stream
   and watches its size. Use `--no-compress` for such data.
 - First contact relies on you comparing the fingerprint, or on `--fingerprint`.

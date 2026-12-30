@@ -1,7 +1,9 @@
 //! Identities, `known_hosts` and `authorized_keys`. Keys are Ed25519 only and
 //! use OpenSSH's file formats, so ssh-keygen can manage them.
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
+use anyhow::ensure;
+use anyhow::{Context, Result, bail};
 use ssh_key::{
     HashAlg, LineEnding, PrivateKey, PublicKey,
     private::{Ed25519Keypair, KeypairData},

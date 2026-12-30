@@ -222,7 +222,7 @@ jobs:
       - uses: vmactions/netbsd-vm@21339cf88be0feed8dbf0021713e38f0af80efb0 # v1.5.5
         with:
           release: '11.1'
-          prepare: PATH=$PATH:/usr/pkg/bin pkgin -y install rust
+          prepare: PATH=$PATH:/usr/sbin pkg_add rust
           run: packaging/ci-bsd.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: netbsd, path: dist, if-no-files-found: error }
