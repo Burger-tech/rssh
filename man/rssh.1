@@ -1,0 +1,182 @@
+.Dd December 29, 2026
+.Dt RSSH 1
+.Os
+.Sh NAME
+.Nm rssh
+.Nd remote shell that survives bad networks
+.Sh SYNOPSIS
+.Nm
+.Op Ar options
+.Oo Ar user Ns @ Oc Ns Ar host
+.Op Ar command ...
+.Nm
+.Op Ar options
+.Fl -copy
+.Ar from ... to
+.Nm
+.Fl -pubkey
+.Sh DESCRIPTION
+.Nm
+runs a shell or a command on a host where
+.Xr rsshd 8
+is running, much like
+.Xr ssh 1 ,
+but over QUIC.
+If the connection is lost or the network changes, the session waits on the
+server and
+.Nm
+returns to it by itself, continuing at the byte where it stopped.
+.Pp
+Logging in takes a key, never a password.
+The first use creates one.
+.Nm
+.Fl -pubkey
+prints the public half, which goes to
+.Ql rsshd authorize
+on the server.
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl p Ar port
+Server port, by default UDP port 7722.
+.It Fl l Ar user
+The account to log in as.
+Each server serves one account, so this only guards against reaching the wrong
+one.
+.It Fl i Ar file
+The private key to use, in OpenSSH format.
+Only Ed25519 keys work.
+.It Fl t , T
+Force or prevent a terminal.
+A shell gets one by default, a command does not.
+.It Fl L Oo Ar bind : Oc Ns Ar port : Ns Ar host : Ns Ar hostport
+Listen here and connect to
+.Ar host
+as seen from the server.
+.It Fl R Oo Ar bind : Oc Ns Ar port : Ns Ar host : Ns Ar hostport
+Listen on the server and connect to
+.Ar host
+as seen from here.
+.It Fl D Oo Ar bind : Oc Ns Ar port
+Listen here as a SOCKS5 proxy that connects from the server.
+.It Fl N
+Only forward ports.
+.It Fl -copy
+Copy files and directories.
+Remote ones are written
+.Oo Ar user Ns @ Oc Ns Ar host : Ns Ar path .
+A copy continues after a lost connection, and a file only appears under its
+name once it is complete.
+Directories need
+.Xr tar 1
+on both sides.
+.It Fl -list
+List your sessions on the server.
+.It Fl -attach Ar id
+Return to a session that is still on the server.
+The start of its id will do.
+.It Fl -kill Ar id
+End a session.
+.It Fl -lossless
+Never skip terminal output.
+Without this, a terminal that falls more than a second behind is sent the
+current screen in place of the backlog.
+.It Fl -no-compress
+Turn compression off.
+.It Fl -hide-typing
+While you type, exchange messages of one size at a steady pace, so that
+someone watching the network cannot tell when you press keys.
+This uses more traffic.
+.It Fl -fingerprint Ar fingerprint
+Accept only the host key with this fingerprint, without asking.
+.It Fl -accept-new
+Trust the key of a new host without asking.
+A changed key is still refused.
+.It Fl -pubkey
+Print your public key, creating a key pair if there is none.
+.El
+.Pp
+At the start of a line in a terminal,
+.Ic ~\&.
+ends the session,
+.Ic ~d
+detaches from it and leaves it running, and
+.Ic ~?\&
+lists these keys.
+.Sh CONFIGURATION
+The
+.Pa config
+file holds settings for hosts.
+Settings below a
+.Ic Host
+line apply to the hosts it names, where
+.Ql *
+and
+.Ql \&?
+are wildcards and
+.Ql \&!
+excludes.
+Settings above the first one apply to all hosts.
+The first value found for a setting wins, except that all matching forwards are
+used.
+.Bd -literal -offset indent
+Host build
+    HostName build.example.org
+    Port 9000
+    LocalForward 8080 localhost:80
+
+Host *
+    HideTyping yes
+.Ed
+.Pp
+The settings are
+.Ic HostName ,
+.Ic User ,
+.Ic Port ,
+.Ic IdentityFile ,
+.Ic Fingerprint ,
+.Ic LocalForward ,
+.Ic RemoteForward
+and
+.Ic DynamicForward ,
+and with
+.Ql yes
+or
+.Ql no ,
+.Ic Compression ,
+.Ic Lossless
+and
+.Ic HideTyping .
+An unknown setting is an error.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev RSSH_HOME
+The directory to use in place of
+.Pa ~/.config/rssh .
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/rssh/config
+Settings.
+.It Pa ~/.config/rssh/id_ed25519
+Your private key.
+.It Pa ~/.config/rssh/known_hosts
+Keys of the hosts you have accepted.
+.El
+.Pp
+On Windows these are in
+.Pa %APPDATA%\erssh .
+.Sh EXIT STATUS
+.Nm
+exits with the status of the remote command, or with 255 if something went
+wrong.
+.Sh SEE ALSO
+.Xr ssh 1 ,
+.Xr rsshd 8
+.Sh SECURITY CONSIDERATIONS
+.Nm
+is new and has had no independent review.
+Compression can leak secrets to someone who controls part of a stream and
+watches its size; use
+.Fl -no-compress
+for such data.

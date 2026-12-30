@@ -1,0 +1,17 @@
+# Runs rsshd for your own account. The packages install this file, so only
+# these are needed:
+#   systemctl --user enable --now rsshd
+#   loginctl enable-linger        # keep it running while you are logged out
+#
+# If you used cargo, copy it to ~/.config/systemd/user/ first, and change the
+# path to %h/.cargo/bin/rsshd.
+[Unit]
+Description=rssh server
+
+[Service]
+ExecStart=/usr/bin/rsshd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

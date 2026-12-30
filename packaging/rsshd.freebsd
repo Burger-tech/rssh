@@ -1,0 +1,29 @@
+#!/bin/sh
+
+# PROVIDE: rsshd
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+#
+# To serve the account "alice", run
+#   sysrc rsshd_enable=YES rsshd_account=alice
+
+. /etc/rc.subr
+
+name=rsshd
+rcvar=rsshd_enable
+load_rc_config $name
+: ${rsshd_enable:=NO}
+: ${rsshd_account:=}
+
+pidfile=/var/run/rsshd.pid
+procname=/usr/sbin/daemon
+command=/usr/sbin/daemon
+command_args="-r -P $pidfile -u $rsshd_account -S -T rsshd /usr/local/bin/rsshd $rsshd_flags"
+rsshd_flags=
+start_precmd=check_account
+
+check_account() {
+    [ -n "$rsshd_account" ] || err 1 "set rsshd_account in rc.conf to the account to serve"
+}
+
+run_rc_command "$1"
