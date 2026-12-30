@@ -1,0 +1,23 @@
+<!-- The Windows installer: puts rssh.exe in Program Files and on the PATH. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="rssh" Manufacturer="Burger-tech" Version="$(Version)" Scope="perMachine"
+           UpgradeCode="5c1d6f0e-8a34-4a5f-9a56-2f0f3b7f6d41">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of rssh is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="rssh">
+        <Component Id="Program">
+          <File Source="rssh.exe" KeyPath="yes" />
+          <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" />
+        </Component>
+        <Component Id="Readme"><File Source="README.md" /></Component>
+        <Component Id="License"><File Source="LICENSE.txt" /></Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="Main">
+      <ComponentRef Id="Program" />
+      <ComponentRef Id="Readme" />
+      <ComponentRef Id="License" />
+    </Feature>
+  </Package>
+</Wix>

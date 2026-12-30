@@ -1,0 +1,249 @@
+# Tests every platform and builds its package. For a version tag, the packages
+# then go to a GitHub release.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: shellcheck packaging/*.sh
+      - run: sudo apt-get update && sudo apt-get install -y mandoc && mandoc -T lint -W warning man/*
+
+  # Runs on any Linux, however old.
+  static:
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-latest }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup toolchain install stable --profile minimal -t $TARGET && rustup default stable
+          cargo build --locked --release --target $TARGET
+          name=rssh-$(packaging/version.sh)-linux-${{ matrix.arch }}
+          CARGO_TARGET_DIR=target/$TARGET packaging/install.sh $PWD/target/$name ''
+          mkdir dist && tar -C target --owner=0 --group=0 -czf dist/$name.tar.gz $name
+          file target/$name/bin/rssh | grep -E 'static(ally|-pie) linked'
+          PATH=$PWD/target/$name/bin:$PATH packaging/smoke.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'static-${{ matrix.arch }}', path: dist, if-no-files-found: error }
+
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust pacman-contrib namcap
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Build, check and install the package
+        run: |
+          git config --global --add safe.directory "$PWD"
+          v=$(packaging/version.sh)
+          useradd -m builder
+          b=/home/builder/pkg
+          mkdir $b dist
+          sed "s/^pkgver=.*/pkgver=$v/" packaging/PKGBUILD > $b/PKGBUILD
+          # makepkg uses this copy in place of the one the release will have.
+          git archive --prefix=rssh-$v/ -o $b/rssh-$v.tar.gz HEAD
+          chown -R builder $b
+          su builder -c "cd $b && updpkgsums && makepkg --printsrcinfo > SRCINFO && makepkg"
+          namcap $b/PKGBUILD $b/*.pkg.tar.zst
+          pacman -U --noconfirm $b/*.pkg.tar.zst
+          su -l builder -c "sh $PWD/packaging/smoke.sh"
+          grep sha256sums $b/PKGBUILD
+          cp $b/*.pkg.tar.zst $b/rssh-$v.tar.gz $b/PKGBUILD $b/SRCINFO dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: arch, path: dist, if-no-files-found: error }
+
+  debian:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-latest }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Build on the oldest supported Debian
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src debian:12 sh -euxc '
+            apt-get update
+            apt-get install -y --no-install-recommends build-essential ca-certificates curl dpkg-dev
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo build --locked --release
+            packaging/deb.sh
+            dpkg-deb -I dist/*.deb
+            dpkg-deb -c dist/*.deb
+          '
+      - name: Install and try it
+        run: |
+          for image in debian:12 debian:13 ubuntu:24.04 ubuntu:26.04; do
+            echo "== $image"
+            docker run --rm -v "$PWD:/src:ro" $image sh -euc '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends /src/dist/*.deb > /dev/null
+              useradd -m user
+              su -l user -c "sh /src/packaging/smoke.sh"
+            '
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'debian-${{ matrix.arch }}', path: dist, if-no-files-found: error }
+
+  windows:
+    needs: static
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # No need for the Visual C++ runtime on the user's machine.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --lib
+      - run: cargo build --locked --release --bin rssh
+      - name: Package
+        shell: bash
+        run: |
+          v=$(packaging/version.sh)
+          name=rssh-$v-windows-x86_64
+          mkdir -p dist target/$name
+          cp target/release/rssh.exe README.md packaging/rssh.wxs target/$name/
+          cp LICENSE target/$name/LICENSE.txt
+          dotnet tool install --global wix --version 5.0.2
+          cd target/$name
+          wix build rssh.wxs -arch x64 -d Version=$v -pdbtype none -o ../../dist/$name.msi
+          rm rssh.wxs
+          cd .. && 7z a ../dist/$name.zip $name
+      - name: Install
+        shell: pwsh
+        run: |
+          $msi = (Get-Item dist/*.msi).FullName
+          $p = Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /l*v install.log" -Wait -PassThru
+          if ($p.ExitCode) { Get-Content install.log -Tail 50; exit 1 }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          if ($path -notlike '*Program Files\rssh*') { throw "not on the PATH: $path" }
+          & "$env:ProgramFiles\rssh\rssh.exe" --version
+          "$env:ProgramFiles\rssh" >> $env:GITHUB_PATH
+      # rsshd does not run on Windows, so the client is tested against Linux.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: static-x86_64, path: server }
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with: { distribution: Debian-13, wsl-version: 2 }
+      - name: Test against a server in WSL
+        shell: pwsh
+        run: |
+          pip install pywinpty
+          $key = rssh --pubkey
+          wsl -u root -- sh -c "useradd -m -s /bin/bash user && tar -C /usr/local --strip-components=1 -xzf server/*.tar.gz"
+          wsl -u user -- rsshd authorize $key
+          $print = wsl -u user -- rsshd fingerprint
+          $address = (wsl -- hostname -I).Trim().Split(' ')[0]
+          Start-Process wsl -ArgumentList '-u user --cd ~ -- rsshd' -NoNewWindow
+          Start-Sleep 3
+          python packaging/windows-test.py $address $print
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: windows, path: dist, if-no-files-found: error }
+
+  freebsd:
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['14', '15']
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
+        with:
+          release: ${{ matrix.release }}
+          prepare: pkg install -y rust
+          run: packaging/ci-bsd.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: 'freebsd-${{ matrix.release }}', path: dist, if-no-files-found: error }
+
+  openbsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4 # v1.5.0
+        with:
+          release: '8.0'
+          prepare: pkg_add rust
+          run: packaging/ci-bsd.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: openbsd, path: dist, if-no-files-found: error }
+
+  netbsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: vmactions/netbsd-vm@21339cf88be0feed8dbf0021713e38f0af80efb0 # v1.5.5
+        with:
+          release: '11.1'
+          prepare: PATH=$PATH:/usr/sbin pkg_add rust
+          run: packaging/ci-bsd.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: netbsd, path: dist, if-no-files-found: error }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, static, arch, debian, windows, freebsd, openbsd, netbsd]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: '[ "v$(packaging/version.sh)" = "$GITHUB_REF_NAME" ]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: dist, merge-multiple: true }
+      - run: cd dist && sha256sum * > ../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-path: dist/* }
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "rssh ${GITHUB_REF_NAME#v}" --notes-file packaging/NOTES.md dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

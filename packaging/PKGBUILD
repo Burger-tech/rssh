@@ -1,0 +1,39 @@
+# Maintainer: Burger-tech <https://github.com/Burger-tech>
+# The binaries are called rssh and rsshd. The package is not, because the AUR
+# already has a different rssh.
+pkgname=rssh-quic
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Remote shell over QUIC with sessions that survive bad networks'
+arch=(x86_64 aarch64)
+url=https://github.com/Burger-tech/rssh
+license=(MIT)
+depends=(glibc libgcc)
+makedepends=(cargo)
+optdepends=('rsync: file synchronisation over rssh')
+conflicts=(rssh)
+# Compiler flags for link-time optimisation break the C code in aws-lc.
+options=(!lto !debug)
+source=("$url/releases/download/v$pkgver/rssh-$pkgver.tar.gz")
+sha256sums=(SKIP) # filled in by the release workflow
+
+prepare() {
+  cd "rssh-$pkgver"
+  cargo fetch --locked
+}
+
+build() {
+  cd "rssh-$pkgver"
+  CARGO_TARGET_DIR=target cargo build --frozen --release
+}
+
+check() {
+  cd "rssh-$pkgver"
+  CARGO_TARGET_DIR=target cargo test --frozen --release --lib
+}
+
+package() {
+  cd "rssh-$pkgver"
+  CARGO_TARGET_DIR=target packaging/install.sh "$pkgdir" /usr
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

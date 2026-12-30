@@ -1,0 +1,13 @@
+#!/bin/ksh
+#
+# To serve the account "alice", run
+#   rcctl enable rsshd && rcctl set rsshd user alice
+
+daemon="/usr/local/bin/rsshd"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=NO
+
+rc_cmd $1

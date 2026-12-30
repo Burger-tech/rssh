@@ -1,0 +1,102 @@
+.Dd December 29, 2026
+.Dt RSSHD 8
+.Os
+.Sh NAME
+.Nm rsshd
+.Nd server for rssh
+.Sh SYNOPSIS
+.Nm
+.Op Cm serve
+.Op Fl -listen Ar address : Ns Ar port
+.Op Fl -linger-shell Ar hours
+.Op Fl -linger-command Ar minutes
+.Op Fl -allow-root
+.Nm
+.Cm authorize Ar key
+.Nm
+.Cm fingerprint
+.Sh DESCRIPTION
+.Nm
+accepts connections from
+.Xr rssh 1 .
+It needs no privileges and serves only the account it runs as.
+To serve several accounts, run one for each, on different ports.
+.Pp
+The commands are:
+.Bl -tag -width Ds
+.It Cm serve
+Run the server in the foreground.
+This is the default.
+.It Cm authorize Ar key
+Let a public key in.
+.Ql rssh --pubkey
+prints the key to give here.
+.It Cm fingerprint
+Print the fingerprint of this host's key, to compare on the first connection.
+.El
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl -listen Ar address : Ns Ar port
+Where to listen.
+It may be repeated.
+The default is UDP port 7722 on every address.
+.It Fl -linger-shell Ar hours
+How long to keep a terminal session whose client has disappeared.
+The default is 24 hours.
+.It Fl -linger-command Ar minutes
+The same for a command without a terminal.
+The default is 15 minutes.
+.It Fl -allow-root
+Run as root.
+Every authorized key then gets a root shell.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.config/rssh/authorized_keys
+The keys that may log in, in the format of
+.Xr sshd 8 .
+The options
+.Ic command="..."
+and
+.Ic no-forwarding
+work.
+A line with any other option is rejected.
+.It Pa ~/.config/rssh/host_ed25519
+The key that identifies this server.
+.El
+.Pp
+.Ev RSSH_HOME
+names a different directory for these.
+.Sh STARTING AT BOOT
+On Linux with systemd:
+.Bd -literal -offset indent
+systemctl --user enable --now rsshd
+loginctl enable-linger
+.Ed
+.Pp
+On FreeBSD, for the account alice:
+.Bd -literal -offset indent
+sysrc rsshd_enable=YES rsshd_account=alice
+service rsshd start
+.Ed
+.Pp
+On OpenBSD:
+.Bd -literal -offset indent
+rcctl enable rsshd
+rcctl set rsshd user alice
+rcctl start rsshd
+.Ed
+.Pp
+Elsewhere, a
+.Ql @reboot rsshd
+line in
+.Xr crontab 5
+does the same.
+.Sh SEE ALSO
+.Xr rssh 1 ,
+.Xr sshd 8
+.Sh SECURITY CONSIDERATIONS
+.Nm
+is new and has had no independent review.
+Keep another way into the machine.
