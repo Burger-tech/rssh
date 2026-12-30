@@ -14,7 +14,8 @@ esac
 work=/home/ci/rssh
 cp -R "$src" $work
 chown -R ci $work
-su -l ci -c "cd rssh && export PATH=\$PATH:/usr/local/bin:/usr/pkg/bin && ulimit -n 1024 && cargo test --release && cargo build --release"
+# /tmp can be too small, so use the disk.
+su -l ci -c "mkdir tmp && cd rssh && export TMPDIR=\$HOME/tmp PATH=\$PATH:/usr/local/bin:/usr/pkg/bin && ulimit -n 1024 && cargo test --release && cargo build --release"
 
 cd $work
 case $os in
@@ -31,7 +32,7 @@ case $os in
         pkg_add dist/*.tgz
         ;;
 esac
-su -l ci -c "PATH=\$PATH:/usr/local/bin:/usr/pkg/bin sh rssh/packaging/smoke.sh"
+su -l ci -c "TMPDIR=\$HOME/tmp PATH=\$PATH:/usr/local/bin:/usr/pkg/bin sh rssh/packaging/smoke.sh"
 
 # The service must serve the chosen account, not root.
 case $os in
