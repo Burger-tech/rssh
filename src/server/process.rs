@@ -9,10 +9,9 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, process::CommandExt},
     },
-    process::Stdio,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
-use tokio::io::unix::AsyncFd;
+use tokio::{io::unix::AsyncFd, net::unix::pipe};
 
 pub struct User {
     pub name: String,
@@ -48,7 +47,13 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
 pub struct Spawned {
     pub child: tokio::process::Child,
     pub pid: i32,
-    pub master: Option<AsyncFd<OwnedFd>>,
+    pub io: Io,
+}
+
+/// Our side of what the command reads and writes.
+pub enum Io {
+    Pty(Arc<AsyncFd<OwnedFd>>),
+    Pipes { stdin: pipe::Sender, stdout: pipe::Receiver, stderr: pipe::Receiver },
 }
 
 pub struct Spec<'a> {
@@ -98,8 +103,7 @@ pub fn spawn(spec: &Spec) -> Result<Spawned> {
     static SPAWN: Mutex<()> = Mutex::new(());
     let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
 
-    let mut master = None;
-    if let Some(p) = spec.pty {
+    let io = if let Some(p) = spec.pty {
         cmd.env("TERM", CString::new(p.term.as_str()).map_or("dumb", |_| p.term.as_str()));
         let (mut m, mut s) = (-1, -1);
         // Some systems declare the last two parameters as mutable.
@@ -116,12 +120,18 @@ pub fn spawn(spec: &Spec) -> Result<Spawned> {
         cmd.stdin(s.try_clone()?).stdout(s.try_clone()?).stderr(s);
         // SAFETY: the AsyncFd owns `m`, so the descriptor stays open and keeps
         // its number for as long as it is registered.
-        master = Some(unsafe { AsyncFd::register(m) }.map_err(io::Error::from)?);
+        Io::Pty(Arc::new(unsafe { AsyncFd::register(m) }.map_err(io::Error::from)?))
     } else {
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    }
+        // Letting tokio make the pipes would register them only once the command
+        // runs. If it has already ended by then, NetBSD refuses.
+        let (stdin, i) = pipe::pipe()?;
+        let (o, stdout) = pipe::pipe()?;
+        let (e, stderr) = pipe::pipe()?;
+        cmd.stdin(i.into_blocking_fd()?).stdout(o.into_blocking_fd()?).stderr(e.into_blocking_fd()?);
+        Io::Pipes { stdin, stdout, stderr }
+    };
 
-    let has_pty = master.is_some();
+    let has_pty = spec.pty.is_some();
     // Only async-signal-safe calls are allowed between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
@@ -135,7 +145,7 @@ pub fn spawn(spec: &Spec) -> Result<Spawned> {
         .spawn()
         .with_context(|| format!("cannot run {}", shell.to_string_lossy()))?;
     let pid = child.id().context("child has no pid")? as i32;
-    Ok(Spawned { child, pid, master })
+    Ok(Spawned { child, pid, io })
 }
 
 pub fn set_size(master: &AsyncFd<OwnedFd>, cols: u16, rows: u16) {

@@ -31,9 +31,9 @@ They are called `rssh-quic`, because several systems already have a different
 | Arch | `sudo pacman -U rssh-quic-*.pkg.tar.zst`, or `makepkg -si` with the `PKGBUILD` |
 | Debian 12+, Ubuntu 24.04+ | `sudo apt install ./rssh-quic_*.deb` |
 | Windows | open the `.msi` (the client only; there is no server for Windows) |
-| FreeBSD 14, 15 | `pkg add rssh-quic-*.pkg` |
-| OpenBSD 8.0 | `pkg_add -D unsigned rssh-quic-*.tgz` |
-| NetBSD 11 | `pkg_add rssh-quic-*.tgz` |
+| FreeBSD 14, 15 | `pkg add rssh-quic-*-freebsd*.pkg` |
+| OpenBSD 8.0 | `pkg_add -D unsigned rssh-quic-VERSION.tgz` (the file without a system in its name) |
+| NetBSD 11 | `pkg_add rssh-quic-*-netbsd*.tgz` |
 | Other Linux | unpack `rssh-*-linux-*.tar.gz` |
 | From source | `cargo install --path .` (needs Rust and a C compiler) |
 

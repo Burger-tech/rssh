@@ -2,7 +2,7 @@
 //! output the client has not confirmed, how much input has arrived, and, for
 //! terminals, a model of the screen. It outlives any one connection.
 
-use super::process::{self, Spawned, Spec, pty_read, pty_write};
+use super::process::{self, Io, Spawned, Spec, pty_read, pty_write};
 use crate::{
     codec::{Packer, Unpacker},
     keys::PubKey,
@@ -155,8 +155,11 @@ pub struct Session {
 
 impl Session {
     pub fn start(id: SessionId, owner: PubKey, spec: &Spec, lossless: bool) -> Result<Arc<Self>> {
-        let Spawned { mut child, pid, master } = process::spawn(spec)?;
-        let master = master.map(Arc::new);
+        let Spawned { mut child, pid, io } = process::spawn(spec)?;
+        let master = match &io {
+            Io::Pty(m) => Some(m.clone()),
+            Io::Pipes { .. } => None,
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         let is_pty = master.is_some();
         let session = Arc::new(Self {
@@ -180,7 +183,7 @@ impl Session {
                 redraw: false,
                 covered: None,
                 cover_due: false,
-                master: master.clone(),
+                master,
                 input: Some(tx),
                 input_off: 0,
                 input_taken: 0,
@@ -196,15 +199,16 @@ impl Session {
         });
 
         let mut readers = tokio::task::JoinSet::new();
-        if let Some(m) = master {
-            readers.spawn(session.clone().read_pty(m.clone()));
-            tokio::spawn(session.clone().feed(rx, async move |d: &[u8]| pty_write(&m, d).await));
-        } else {
-            let (o, e) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-            readers.spawn(session.clone().read_pipe(o, false));
-            readers.spawn(session.clone().read_pipe(e, true));
-            let mut stdin = child.stdin.take().unwrap();
-            tokio::spawn(session.clone().feed(rx, async move |d: &[u8]| stdin.write_all(d).await));
+        match io {
+            Io::Pty(m) => {
+                readers.spawn(session.clone().read_pty(m.clone()));
+                tokio::spawn(session.clone().feed(rx, async move |d: &[u8]| pty_write(&m, d).await));
+            }
+            Io::Pipes { mut stdin, stdout, stderr } => {
+                readers.spawn(session.clone().read_pipe(stdout, false));
+                readers.spawn(session.clone().read_pipe(stderr, true));
+                tokio::spawn(session.clone().feed(rx, async move |d: &[u8]| stdin.write_all(d).await));
+            }
         }
         let s = session.clone();
         tokio::spawn(async move {

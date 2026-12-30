@@ -35,4 +35,5 @@ pkg_create -A "$(uname -p)" -B "$stage/root" -p /usr/local -f "$stage/plist" -d 
     -D FULLPKGPATH=net/rssh-quic -D HOMEPAGE=https://github.com/Burger-tech/rssh \
     -D MAINTAINER='Burger-tech <Burger-tech@users.noreply.github.com>' \
     "$stage/rssh-quic-$version.tgz"
-mv "$stage/rssh-quic-$version.tgz" "dist/rssh-quic-$version-openbsd$(uname -r)-$(uname -p).tgz"
+# pkg_add refuses a file whose name differs from the package's.
+mv "$stage/rssh-quic-$version.tgz" dist/

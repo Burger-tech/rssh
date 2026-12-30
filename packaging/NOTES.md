@@ -4,7 +4,7 @@
 | Debian 12+, Ubuntu 24.04+ | `.deb` | `sudo apt install ./FILE` |
 | Windows (client only) | `.msi`, or `.zip` | open it |
 | FreeBSD 14, 15 | `freebsd*.pkg` | `pkg add FILE` |
-| OpenBSD 8.0 | `openbsd*.tgz` | `pkg_add -D unsigned FILE` |
+| OpenBSD 8.0 | `rssh-quic-VERSION.tgz` (keep this name) | `pkg_add -D unsigned FILE` |
 | NetBSD 11 | `netbsd*.tgz` | `pkg_add FILE` |
 | Other Linux | `linux-*.tar.gz` | unpack it; the programs need no libraries |
 
